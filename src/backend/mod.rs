@@ -22,8 +22,14 @@ pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CalendarEr
 
 /// Abstraction over a platform or test calendar store.
 pub trait CalendarBackend: Send + Sync {
+    /// Synchronously checks the current calendar permission status without prompting the user.
+    fn check_permission_sync(&self) -> Result<PermissionStatus, CalendarError>;
+
     /// Checks the current calendar permission status without prompting the user.
-    fn check_permission(&self) -> BackendFuture<'_, PermissionStatus>;
+    fn check_permission(&self) -> BackendFuture<'_, PermissionStatus> {
+        let res = self.check_permission_sync();
+        Box::pin(async move { res })
+    }
 
     /// Requests calendar permission from the user and returns the resulting status.
     fn request_permission(&self) -> BackendFuture<'_, PermissionStatus>;
@@ -89,19 +95,24 @@ where
 pub struct PlatformBackend;
 
 impl CalendarBackend for PlatformBackend {
-    fn check_permission(&self) -> BackendFuture<'_, PermissionStatus> {
+    fn check_permission_sync(&self) -> Result<PermissionStatus, CalendarError> {
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         {
-            apple::AppleBackend.check_permission()
+            apple::AppleBackend.check_permission_sync()
         }
         #[cfg(target_os = "android")]
         {
-            android::AndroidBackend.check_permission()
+            android::AndroidBackend.check_permission_sync()
         }
         #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
         {
-            unsupported::UnsupportedBackend.check_permission()
+            unsupported::UnsupportedBackend.check_permission_sync()
         }
+    }
+
+    fn check_permission(&self) -> BackendFuture<'_, PermissionStatus> {
+        let res = self.check_permission_sync();
+        Box::pin(async move { res })
     }
 
     fn request_permission(&self) -> BackendFuture<'_, PermissionStatus> {

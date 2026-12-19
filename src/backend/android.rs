@@ -296,15 +296,13 @@ impl AndroidBackend {
 }
 
 impl CalendarBackend for AndroidBackend {
-    fn check_permission(&self) -> BackendFuture<'_, PermissionStatus> {
-        Box::pin(async {
-            match permissions::states(&[READ_CALENDAR, WRITE_CALENDAR]) {
-                Ok(states) if states.len() == 2 => Ok(map_permission_pair(states[0], states[1])),
-                Ok(_) => Ok(PermissionStatus::Unavailable),
-                Err(PermissionError::NotStarted) => Ok(PermissionStatus::Unavailable),
-                Err(err) => Err(map_permission_error(err)),
-            }
-        })
+    fn check_permission_sync(&self) -> Result<PermissionStatus, CalendarError> {
+        match permissions::states(&[READ_CALENDAR, WRITE_CALENDAR]) {
+            Ok(states) if states.len() == 2 => Ok(map_permission_pair(states[0], states[1])),
+            Ok(_) => Ok(PermissionStatus::Unavailable),
+            Err(PermissionError::NotStarted) => Ok(PermissionStatus::Unavailable),
+            Err(err) => Err(map_permission_error(err)),
+        }
     }
 
     fn request_permission(&self) -> BackendFuture<'_, PermissionStatus> {

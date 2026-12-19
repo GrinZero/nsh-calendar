@@ -109,6 +109,11 @@ impl CalendarClient {
         Self { backend }
     }
 
+    /// Synchronously checks the current OS calendar permission status without prompting the user.
+    pub fn check_permission_sync(&self) -> Result<PermissionStatus, CalendarError> {
+        self.backend.check_permission_sync()
+    }
+
     /// Checks the current OS calendar permission status without prompting the user.
     pub async fn check_permission(&self) -> Result<PermissionStatus, CalendarError> {
         self.backend.check_permission().await
@@ -167,6 +172,11 @@ impl CalendarClient {
         let cal_id = validation::validate_optional_calendar_id(calendar_id)?;
         self.backend.delete_event(&id, cal_id.as_deref()).await
     }
+}
+
+/// Synchronously checks the current OS calendar permission status without prompting the user.
+pub fn check_permission_sync() -> Result<PermissionStatus, CalendarError> {
+    active_client().check_permission_sync()
 }
 
 /// Checks the current OS calendar permission status without prompting the user.

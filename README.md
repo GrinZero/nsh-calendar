@@ -1,6 +1,6 @@
 # nsh-calendar
 
-Cross-platform system calendar [`nshm`](https://nsh.dev) crate for **Native Shell (NSH 0.10.1+)** apps, providing strongly-typed Rust APIs and `#[native_module("nsh-calendar")]` TSX bindings over each platform's native calendar store.
+Cross-platform system calendar [`nshm`](https://nsh.dev) crate for **Native Shell (NSH 0.9.0–0.10.x)** apps, providing strongly-typed Rust APIs and `#[native_module("nsh-calendar")]` TSX bindings over each platform's native calendar store.
 
 - **iOS & macOS**: Shared Apple `EventKit` backend with iOS 17+ / macOS 14+ `requestFullAccessToEventsWithCompletion:` support, automatic fallback on earlier OS versions, and chunked queries for ranges beyond EventKit's 4-year predicate limit.
 - **Android**: Generic `CalendarContract` Java bridge (`dev.nsh.calendar.CalendarBridge`) loaded through `ndk-context` and the `Application` `ClassLoader`, integrated with `nsh-platform-android`'s `nsh::permissions` runtime permission flow.
@@ -65,7 +65,8 @@ use nsh_calendar::{
 };
 
 pub async fn sync_demo() -> Result<(), CalendarError> {
-    let status = nsh_calendar::check_permission().await?;
+    // Use `check_permission_sync()` for synchronous callers or `check_permission().await` in async flows.
+    let status = nsh_calendar::check_permission_sync()?;
     if status == PermissionStatus::Undetermined {
         let next = nsh_calendar::request_permission().await?;
         if !next.can_read() {

@@ -239,16 +239,13 @@ fn overlaps_query(event: &CalendarEvent, query: &EventQuery) -> bool {
 }
 
 impl CalendarBackend for FakeCalendarBackend {
-    fn check_permission(&self) -> BackendFuture<'_, PermissionStatus> {
-        let res = {
-            let mut state = self.lock();
-            state.recorded_ops.push(FakeOperation::CheckPermission);
-            match take_injected_error(&mut state, FakeOperation::CheckPermission) {
-                Some(err) => Err(err),
-                None => Ok(state.permission),
-            }
-        };
-        Box::pin(async move { res })
+    fn check_permission_sync(&self) -> Result<PermissionStatus, CalendarError> {
+        let mut state = self.lock();
+        state.recorded_ops.push(FakeOperation::CheckPermission);
+        match take_injected_error(&mut state, FakeOperation::CheckPermission) {
+            Some(err) => Err(err),
+            None => Ok(state.permission),
+        }
     }
 
     fn request_permission(&self) -> BackendFuture<'_, PermissionStatus> {

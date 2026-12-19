@@ -155,6 +155,11 @@ pub(crate) struct Calendar;
 
 #[module]
 impl Calendar {
+    /// Synchronously checks the current OS calendar permission status without prompting the user.
+    pub(crate) fn check_permission_sync() -> Result<PermissionStatus, JsError> {
+        crate::check_permission_sync().map_err(to_js_error)
+    }
+
     /// Checks the current OS calendar permission status without prompting the user.
     pub(crate) async fn check_permission() -> Result<PermissionStatus, JsError> {
         crate::check_permission().await.map_err(to_js_error)

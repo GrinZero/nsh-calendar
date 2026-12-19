@@ -200,8 +200,8 @@ impl AppleBackend {
 }
 
 impl CalendarBackend for AppleBackend {
-    fn check_permission(&self) -> BackendFuture<'_, PermissionStatus> {
-        Box::pin(async { Ok(Self::permission_status_sync()) })
+    fn check_permission_sync(&self) -> Result<PermissionStatus, CalendarError> {
+        Ok(Self::permission_status_sync())
     }
 
     fn request_permission(&self) -> BackendFuture<'_, PermissionStatus> {
@@ -273,6 +273,10 @@ mod tests {
         // Cargo test binaries have no app bundle identifier or Info.plist usage description.
         assert_eq!(
             AppleBackend::permission_status_sync(),
+            PermissionStatus::Unavailable
+        );
+        assert_eq!(
+            AppleBackend.check_permission_sync().unwrap(),
             PermissionStatus::Unavailable
         );
         assert_eq!(

@@ -12,8 +12,8 @@ const UNSUPPORTED_MSG: &str = "system calendar is only supported on iOS, macOS, 
 pub(crate) struct UnsupportedBackend;
 
 impl CalendarBackend for UnsupportedBackend {
-    fn check_permission(&self) -> BackendFuture<'_, PermissionStatus> {
-        Box::pin(async { Ok(PermissionStatus::Unavailable) })
+    fn check_permission_sync(&self) -> Result<PermissionStatus, CalendarError> {
+        Ok(PermissionStatus::Unavailable)
     }
 
     fn request_permission(&self) -> BackendFuture<'_, PermissionStatus> {

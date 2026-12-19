@@ -478,11 +478,43 @@ async fn error_injection_and_global_backend_override() {
     assert_eq!(client.list_calendars().await.unwrap().len(), 1);
 
     // Global override routes top-level functions to the fake backend.
-    nsh_calendar::set_backend(backend);
+    nsh_calendar::set_backend(backend.clone());
+    assert_eq!(
+        nsh_calendar::check_permission_sync().unwrap(),
+        PermissionStatus::Granted
+    );
     let cals = nsh_calendar::list_calendars().await.unwrap();
     assert_eq!(cals.len(), 1);
     assert_eq!(cals[0].id, "primary");
     nsh_calendar::clear_backend();
+}
+
+#[test]
+fn synchronous_check_permission_reflects_state_and_injected_errors() {
+    let backend = Arc::new(FakeCalendarBackend::empty());
+    let client = CalendarClient::with_backend(backend.clone());
+
+    assert_eq!(
+        client.check_permission_sync().unwrap(),
+        PermissionStatus::Undetermined
+    );
+    backend.set_permission(PermissionStatus::WriteOnly);
+    assert_eq!(
+        client.check_permission_sync().unwrap(),
+        PermissionStatus::WriteOnly
+    );
+    backend.inject_next_error(
+        FakeOperation::CheckPermission,
+        CalendarError::Backend("transient status check error".into()),
+    );
+    assert_eq!(
+        client.check_permission_sync().unwrap_err(),
+        CalendarError::Backend("transient status check error".into())
+    );
+    assert_eq!(
+        client.check_permission_sync().unwrap(),
+        PermissionStatus::WriteOnly
+    );
 }
 
 #[test]
