@@ -1,6 +1,6 @@
 //! Android `CalendarContract` JNI + `nsh-platform-android` runtime permissions backend.
 
-use std::sync::OnceLock;
+use std::{ffi::c_void, mem::ManuallyDrop, sync::OnceLock};
 
 use jni::{
     JNIEnv, JavaVM,
@@ -23,41 +23,37 @@ const BRIDGE_CLASS_NAME: &str = "dev.nsh.calendar.CalendarBridge";
 static CLASS_LOADER: OnceLock<GlobalRef> = OnceLock::new();
 static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 
-fn java_vm() -> Result<JavaVM, CalendarError> {
-    let raw = ndk_context::android_context().vm();
-    if raw.is_null() {
+fn android_context_ptrs() -> Result<(*mut c_void, *mut c_void), CalendarError> {
+    let ctx = std::panic::catch_unwind(ndk_context::android_context).map_err(|_| {
+        CalendarError::Unsupported(
+            "Android ndk-context has not been initialized by the host".into(),
+        )
+    })?;
+    let vm = ctx.vm();
+    if vm.is_null() {
         return Err(CalendarError::Unsupported(
-            "Android JavaVM is unavailable (ndk-context not initialized)".into(),
+            "Android JavaVM is unavailable (ndk-context vm pointer is null)".into(),
         ));
     }
-    // SAFETY: NSH initializes `ndk-context` with the process JavaVM before app code runs.
-    unsafe { JavaVM::from_raw(raw.cast()) }
-        .map_err(|err| CalendarError::Backend(format!("failed to obtain Android JavaVM: {err}")))
-}
-
-fn app_context() -> Result<JObject<'static>, CalendarError> {
-    let raw = ndk_context::android_context().context();
-    if raw.is_null() {
+    let context = ctx.context();
+    if context.is_null() {
         return Err(CalendarError::Unsupported(
-            "Android Application Context is unavailable".into(),
+            "Android Application Context is unavailable (ndk-context context pointer is null)"
+                .into(),
         ));
     }
-    // SAFETY: NSH stores a process-lifetime global reference to the Application Context.
-    Ok(unsafe { JObject::from_raw(raw.cast()) })
+    Ok((vm, context))
 }
 
-fn app_class_loader(env: &mut JNIEnv<'_>) -> jni::errors::Result<&'static GlobalRef> {
+fn app_class_loader(
+    env: &mut JNIEnv<'_>,
+    context: &JObject<'_>,
+) -> jni::errors::Result<&'static GlobalRef> {
     if let Some(loader) = CLASS_LOADER.get() {
         return Ok(loader);
     }
-    let raw_context = ndk_context::android_context().context();
-    if raw_context.is_null() {
-        return Err(jni::errors::Error::NullPtr("android application context"));
-    }
-    // SAFETY: NSH keeps a process-lifetime global reference to the Application Context.
-    let context = unsafe { JObject::from_raw(raw_context.cast()) };
     let loader = env
-        .call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
         .l()?;
     if loader.is_null() {
         return Err(jni::errors::Error::NullPtr("android class loader"));
@@ -66,11 +62,14 @@ fn app_class_loader(env: &mut JNIEnv<'_>) -> jni::errors::Result<&'static Global
     Ok(CLASS_LOADER.get_or_init(|| global))
 }
 
-fn bridge_class(env: &mut JNIEnv<'_>) -> jni::errors::Result<&'static GlobalRef> {
+fn bridge_class(
+    env: &mut JNIEnv<'_>,
+    context: &JObject<'_>,
+) -> jni::errors::Result<&'static GlobalRef> {
     if let Some(class) = BRIDGE_CLASS.get() {
         return Ok(class);
     }
-    let loader = app_class_loader(env)?;
+    let loader = app_class_loader(env, context)?;
     let class_name = env.new_string(BRIDGE_CLASS_NAME)?;
     let loaded = env
         .call_method(
@@ -93,29 +92,43 @@ fn extract_java_exception(env: &mut JNIEnv<'_>) -> Option<String> {
     }
     let throwable = env.exception_occurred().ok()?;
     let _ = env.exception_clear();
-    let msg_obj = env
+    let is_security = env
+        .is_instance_of(&throwable, "java/lang/SecurityException")
+        .unwrap_or(false);
+    let msg = env
         .call_method(&throwable, "getMessage", "()Ljava/lang/String;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    if msg_obj.is_null() {
-        return Some("ERR_CALENDAR_BACKEND: Java exception without message".into());
-    }
-    env.get_string(&JString::from(msg_obj))
         .ok()
-        .map(String::from)
+        .and_then(|v| v.l().ok())
+        .filter(|obj| !obj.is_null())
+        .and_then(|obj| env.get_string(&JString::from(obj)).ok().map(String::from));
+
+    if is_security {
+        let reason = msg.unwrap_or_else(|| "Android calendar permission denied".into());
+        return Some(format!("ERR_CALENDAR_PERMISSION_DENIED: {reason}"));
+    }
+    Some(msg.unwrap_or_else(|| "ERR_CALENDAR_BACKEND: Java exception without message".into()))
 }
 
 fn with_bridge<T>(
-    operation: impl FnOnce(&mut JNIEnv<'_>, &JClass<'_>, &JObject<'static>) -> jni::errors::Result<T>,
+    operation: impl FnOnce(&mut JNIEnv<'_>, &JClass<'_>, &JObject<'_>) -> jni::errors::Result<T>,
 ) -> Result<T, CalendarError> {
-    let vm = java_vm()?;
-    let context = app_context()?;
+    let (raw_vm, raw_context) = android_context_ptrs()?;
+    // SAFETY: NSH initializes `ndk-context` with the process JavaVM before app code runs.
+    let vm = unsafe { JavaVM::from_raw(raw_vm.cast()) }
+        .map_err(|err| CalendarError::Backend(format!("failed to obtain Android JavaVM: {err}")))?;
     let mut env = vm
         .attach_current_thread()
         .map_err(|err| CalendarError::Backend(format!("failed to attach JNI thread: {err}")))?;
     let result = env.with_local_frame(32, |env| {
-        let class = bridge_class(env)?;
+        // SAFETY: `raw_context` is a process-lifetime borrowed global reference managed by NSH.
+        // Wrap in `ManuallyDrop` so we never delete the host's global ref, and derive one
+        // frame-scoped local reference via `NewLocalRef` to reuse for all JNI calls in this frame.
+        let borrowed_context = ManuallyDrop::new(unsafe { JObject::from_raw(raw_context.cast()) });
+        let context = env.new_local_ref(&*borrowed_context)?;
+        if context.is_null() {
+            return Err(jni::errors::Error::NullPtr("android application context"));
+        }
+        let class = bridge_class(env, &context)?;
         operation(env, class.as_obj().into(), &context)
     });
     match result {

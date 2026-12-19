@@ -8,6 +8,9 @@ pub enum PermissionStatus {
     /// Full read and write access to calendars and events.
     Granted,
     /// Write-only access (e.g., iOS 17+ / macOS 14+ add-only access, or Android `WRITE_CALENDAR` without read).
+    ///
+    /// Permits creating new events, but does not permit listing calendars/events or modifying/deleting
+    /// existing events (which require reading the existing event first).
     WriteOnly,
     /// Read-only access (e.g., Android `READ_CALENDAR` without `WRITE_CALENDAR`).
     ReadOnly,
@@ -26,9 +29,17 @@ impl PermissionStatus {
         matches!(self, Self::Granted | Self::ReadOnly)
     }
 
-    /// Returns `true` when creating, updating, or deleting events is permitted.
+    /// Returns `true` when creating new events is permitted.
+    ///
+    /// Note that updating or deleting existing events requires [`Self::can_modify_existing`]
+    /// (full read and write access), because existing events must be read before mutation.
     pub const fn can_write(self) -> bool {
         matches!(self, Self::Granted | Self::WriteOnly)
+    }
+
+    /// Returns `true` when updating or deleting existing events is permitted (requires full access).
+    pub const fn can_modify_existing(self) -> bool {
+        matches!(self, Self::Granted)
     }
 
     /// Returns `true` when full read/write access is granted.
@@ -153,10 +164,16 @@ pub struct CalendarEvent {
     /// Whether this event spans whole days.
     #[serde(default)]
     pub all_day: bool,
+    /// Whether this event belongs to a recurring series or detached recurrence.
+    ///
+    /// Updating or deleting recurring events is currently rejected with
+    /// [`crate::CalendarError::Unsupported`] until occurrence-scope selection is supported.
+    #[serde(default)]
+    pub recurring: bool,
     /// Optional IANA time zone identifier (e.g. `"America/Los_Angeles"`, `"UTC"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
-    /// Optional URL associated with the event.
+    /// Optional URL associated with the event (Apple EventKit only; omitted on Android).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Occurrence start timestamp in Unix epoch milliseconds for expanded instances.
@@ -174,12 +191,19 @@ pub struct CalendarEvent {
 }
 
 /// Query parameters for listing events within a time window.
+///
+/// Overlap semantics are consistent across Apple, Android, and fake backends:
+/// - For non-empty intervals (`start_ms < end_ms`): matches non-zero events with
+///   `event.end_ms > start_ms && event.start_ms < end_ms`, and zero-duration events with
+///   `event.start_ms >= start_ms && event.start_ms <= end_ms`.
+/// - For point-in-time queries (`start_ms == end_ms`): matches any event with
+///   `event.start_ms <= start_ms && event.end_ms >= start_ms`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventQuery {
-    /// Inclusive lower bound of the query window in Unix epoch milliseconds.
+    /// Start of the query window in Unix epoch milliseconds.
     pub start_ms: i64,
-    /// Inclusive upper bound of the query window in Unix epoch milliseconds (must be `>= start_ms`).
+    /// End of the query window in Unix epoch milliseconds (must be `>= start_ms`).
     pub end_ms: i64,
     /// Optional calendar ID filter (`None` queries all visible calendars; `Some(vec![])` returns empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,7 +258,7 @@ pub struct CreateEventRequest {
     /// Optional IANA time zone identifier (e.g. `"UTC"`, `"Asia/Shanghai"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
-    /// Optional URL associated with the event.
+    /// Optional URL associated with the event (Apple EventKit only; ignored on Android).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -285,7 +309,7 @@ impl CreateEventRequest {
         self
     }
 
-    /// Sets the URL associated with this event.
+    /// Sets the URL associated with this event (Apple EventKit only; ignored on Android).
     pub fn url(mut self, url: impl Into<String>) -> Self {
         self.url = Some(url.into());
         self
@@ -322,7 +346,7 @@ pub struct UpdateEventRequest {
     /// Updated IANA time zone identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
-    /// Updated URL (empty string clears the URL on Apple platforms).
+    /// Updated URL (empty string clears the URL on Apple platforms; ignored on Android).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -381,7 +405,7 @@ impl UpdateEventRequest {
         self
     }
 
-    /// Updates the URL.
+    /// Updates the URL (Apple EventKit only; ignored on Android).
     pub fn url(mut self, url: impl Into<String>) -> Self {
         self.url = Some(url.into());
         self

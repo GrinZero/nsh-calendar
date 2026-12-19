@@ -42,6 +42,7 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo test --all-targets --all-features
+      - run: cargo test --doc --all-features
       - run: cargo test --all-targets --no-default-features
 
   cross-check:
@@ -77,7 +78,12 @@ jobs:
           echo "CC_armv7_linux_androideabi=$bin/armv7a-linux-androideabi26-clang" >> "$GITHUB_ENV"
           echo "AR_armv7_linux_androideabi=$bin/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$bin/armv7a-linux-androideabi26-clang" >> "$GITHUB_ENV"
-      - run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
+      - name: Clippy (native targets)
+        if: matrix.target != 'wasm32-unknown-unknown'
+        run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
+      - name: Clippy (wasm32 lib)
+        if: matrix.target == 'wasm32-unknown-unknown'
+        run: cargo clippy --target ${{ matrix.target }} --lib --all-features -- -D warnings
 
   android-jar:
     name: android jar reproducibility

@@ -86,6 +86,9 @@ async fn read_only_and_write_only_permission_boundaries() {
 
     // Read-only permits listing calendars/events, rejects mutations.
     backend.set_permission(PermissionStatus::ReadOnly);
+    assert!(PermissionStatus::ReadOnly.can_read());
+    assert!(!PermissionStatus::ReadOnly.can_write());
+    assert!(!PermissionStatus::ReadOnly.can_modify_existing());
     assert_eq!(client.list_calendars().await.unwrap().len(), 1);
     assert!(
         client
@@ -100,8 +103,12 @@ async fn read_only_and_write_only_permission_boundaries() {
         Err(CalendarError::PermissionDenied(_))
     ));
 
-    // Write-only permits creating events, rejects reads.
+    // Write-only permits creating new events, but rejects reads, updates, and deletes
+    // (updating/deleting existing events requires reading them first).
     backend.set_permission(PermissionStatus::WriteOnly);
+    assert!(!PermissionStatus::WriteOnly.can_read());
+    assert!(PermissionStatus::WriteOnly.can_write());
+    assert!(!PermissionStatus::WriteOnly.can_modify_existing());
     assert!(matches!(
         client.list_calendars().await,
         Err(CalendarError::PermissionDenied(_))
@@ -116,6 +123,17 @@ async fn read_only_and_write_only_permission_boundaries() {
         .unwrap();
     assert_eq!(created.title, "Write Only Event");
     assert_eq!(created.calendar_id, "primary");
+
+    assert!(matches!(
+        client
+            .update_event(&created.id, &UpdateEventRequest::new().title("Edited"))
+            .await,
+        Err(CalendarError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        client.delete_event(&created.id, None).await,
+        Err(CalendarError::PermissionDenied(_))
+    ));
 }
 
 #[tokio::test]
@@ -138,6 +156,7 @@ async fn full_crud_and_query_filtering() {
         .await
         .unwrap();
     assert_eq!(e1.calendar_id, "work");
+    assert!(!e1.recurring);
     assert_eq!(e1.description.as_deref(), Some("Daily sync"));
     assert_eq!(e1.location.as_deref(), Some("Zoom"));
     assert_eq!(e1.time_zone.as_deref(), Some("America/Los_Angeles"));
@@ -220,6 +239,84 @@ async fn full_crud_and_query_filtering() {
 }
 
 #[tokio::test]
+async fn rejects_updating_or_deleting_recurring_events() {
+    let backend = Arc::new(FakeCalendarBackend::new());
+    backend.seed_event(CalendarEvent {
+        id: "weekly-standup".into(),
+        calendar_id: "primary".into(),
+        title: "Weekly Standup".into(),
+        description: None,
+        location: None,
+        start_ms: 1_700_000_000_000,
+        end_ms: 1_700_001_800_000,
+        all_day: false,
+        recurring: true,
+        time_zone: Some("UTC".into()),
+        url: None,
+        occurrence_start_ms: Some(1_700_000_000_000),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        attendees: Vec::new(),
+    });
+
+    let client = CalendarClient::with_backend(backend.clone());
+    let listed = client
+        .list_events(&EventQuery::new(1_699_999_000_000, 1_700_005_000_000))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].recurring);
+
+    assert!(matches!(
+        client
+            .update_event(
+                "weekly-standup",
+                &UpdateEventRequest::new().title("Changed")
+            )
+            .await,
+        Err(CalendarError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.delete_event("weekly-standup", Some("primary")).await,
+        Err(CalendarError::Unsupported(_))
+    ));
+    // Recurring event remains untouched.
+    assert_eq!(backend.events().len(), 1);
+    assert_eq!(backend.events()[0].title, "Weekly Standup");
+}
+
+#[tokio::test]
+async fn avoids_fake_event_id_collisions_with_seeded_events() {
+    let backend = Arc::new(FakeCalendarBackend::new());
+    backend.seed_event(CalendarEvent {
+        id: "fake-event-1".into(),
+        calendar_id: "primary".into(),
+        title: "Seeded".into(),
+        description: None,
+        location: None,
+        start_ms: 100,
+        end_ms: 200,
+        all_day: false,
+        recurring: false,
+        time_zone: None,
+        url: None,
+        occurrence_start_ms: Some(100),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        attendees: Vec::new(),
+    });
+
+    let client = CalendarClient::with_backend(backend.clone());
+    let created = client
+        .create_event(&CreateEventRequest::new("Created", 300, 400))
+        .await
+        .unwrap();
+    assert_ne!(created.id, "fake-event-1");
+    assert_eq!(created.id, "fake-event-2");
+    assert_eq!(backend.events().len(), 2);
+}
+
+#[tokio::test]
 async fn enforces_read_only_calendars_and_partial_time_validation() {
     let backend = Arc::new(FakeCalendarBackend::new());
     backend.add_calendar(holidays_calendar());
@@ -232,6 +329,7 @@ async fn enforces_read_only_calendars_and_partial_time_validation() {
         start_ms: 1_704_067_200_000,
         end_ms: 1_704_153_600_000,
         all_day: true,
+        recurring: false,
         time_zone: Some("UTC".into()),
         url: None,
         occurrence_start_ms: Some(1_704_067_200_000),
@@ -294,7 +392,7 @@ async fn enforces_read_only_calendars_and_partial_time_validation() {
 }
 
 #[tokio::test]
-async fn date_boundaries_all_day_and_pre_epoch_timestamps() {
+async fn date_boundaries_point_queries_all_day_and_pre_epoch_timestamps() {
     let backend = Arc::new(FakeCalendarBackend::new());
     let client = CalendarClient::with_backend(backend);
 
@@ -313,6 +411,12 @@ async fn date_boundaries_all_day_and_pre_epoch_timestamps() {
         .await
         .unwrap();
 
+    // Spanning interval event covering t = 5_000.
+    let spanning = client
+        .create_event(&CreateEventRequest::new("Focus Block", 4_000, 6_000).time_zone("UTC"))
+        .await
+        .unwrap();
+
     // Multi-day all-day event.
     let allday = client
         .create_event(
@@ -324,13 +428,14 @@ async fn date_boundaries_all_day_and_pre_epoch_timestamps() {
         .unwrap();
     assert!(allday.all_day);
 
-    // Point query at exact timestamp finds point event.
-    let found_point = client
+    // Point query at exact timestamp finds both the spanning event and the point event.
+    let at_point = client
         .list_events(&EventQuery::new(5_000, 5_000))
         .await
         .unwrap();
-    assert_eq!(found_point.len(), 1);
-    assert_eq!(found_point[0].id, point.id);
+    assert_eq!(at_point.len(), 2);
+    assert_eq!(at_point[0].id, spanning.id);
+    assert_eq!(at_point[1].id, point.id);
 
     // Exclusive boundary: event ending at query.start_ms is not overlapping.
     let after_historic = client
@@ -391,6 +496,7 @@ fn serde_round_trips_camel_case_wire_format() {
         start_ms: 1_700_000_000_000,
         end_ms: 1_700_003_600_000,
         all_day: false,
+        recurring: true,
         time_zone: Some("UTC".into()),
         url: Some("https://nsh.dev".into()),
         occurrence_start_ms: Some(1_700_000_000_000),
@@ -406,6 +512,7 @@ fn serde_round_trips_camel_case_wire_format() {
     assert!(json.contains("\"calendarId\":\"cal-1\""));
     assert!(json.contains("\"startMs\":1700000000000"));
     assert!(json.contains("\"allDay\":false"));
+    assert!(json.contains("\"recurring\":true"));
     assert!(json.contains("\"timeZone\":\"UTC\""));
     assert!(json.contains("\"needs_action\""));
     let decoded: CalendarEvent = serde_json::from_str(&json).unwrap();

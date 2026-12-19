@@ -348,10 +348,16 @@ impl CalendarBackend for FakeCalendarBackend {
                 match resolve_target_calendar(&state.calendars, request.calendar_id.as_deref()) {
                     Ok(cal) => {
                         let cal_id = cal.id.clone();
-                        let seq = state.next_event_seq;
-                        state.next_event_seq += 1;
+                        let id = loop {
+                            let seq = state.next_event_seq;
+                            state.next_event_seq += 1;
+                            let candidate = format!("fake-event-{seq}");
+                            if !state.events.iter().any(|e| e.id == candidate) {
+                                break candidate;
+                            }
+                        };
                         let event = CalendarEvent {
-                            id: format!("fake-event-{seq}"),
+                            id,
                             calendar_id: cal_id,
                             title: request.title.clone(),
                             description: request.description.clone(),
@@ -359,6 +365,7 @@ impl CalendarBackend for FakeCalendarBackend {
                             start_ms: request.start_ms,
                             end_ms: request.end_ms,
                             all_day: request.all_day,
+                            recurring: false,
                             time_zone: request.time_zone.clone(),
                             url: request.url.clone(),
                             occurrence_start_ms: Some(request.start_ms),
@@ -386,9 +393,9 @@ impl CalendarBackend for FakeCalendarBackend {
             state.recorded_ops.push(FakeOperation::UpdateEvent);
             if let Some(err) = take_injected_error(&mut state, FakeOperation::UpdateEvent) {
                 Err(err)
-            } else if !state.permission.can_write() {
+            } else if !state.permission.can_modify_existing() {
                 Err(CalendarError::PermissionDenied(
-                    "calendar write permission is not granted".into(),
+                    "full calendar read/write permission is required to update events".into(),
                 ))
             } else {
                 let idx = state.events.iter().position(|e| e.id == event_id);
@@ -397,6 +404,14 @@ impl CalendarBackend for FakeCalendarBackend {
                         "event '{event_id}' not found"
                     ))),
                     Some(index) => {
+                        if state.events[index].recurring {
+                            return Box::pin(async {
+                                Err(CalendarError::Unsupported(
+                                    "updating recurring events is not supported yet (occurrence scope selection is required)"
+                                        .into(),
+                                ))
+                            });
+                        }
                         let current_cal_id = state.events[index].calendar_id.clone();
                         let current_is_ro = state
                             .calendars
@@ -478,9 +493,9 @@ impl CalendarBackend for FakeCalendarBackend {
             state.recorded_ops.push(FakeOperation::DeleteEvent);
             if let Some(err) = take_injected_error(&mut state, FakeOperation::DeleteEvent) {
                 Err(err)
-            } else if !state.permission.can_write() {
+            } else if !state.permission.can_modify_existing() {
                 Err(CalendarError::PermissionDenied(
-                    "calendar write permission is not granted".into(),
+                    "full calendar read/write permission is required to delete events".into(),
                 ))
             } else {
                 let idx = state.events.iter().position(|e| {
@@ -491,6 +506,14 @@ impl CalendarBackend for FakeCalendarBackend {
                         "event '{event_id}' not found"
                     ))),
                     Some(index) => {
+                        if state.events[index].recurring {
+                            return Box::pin(async {
+                                Err(CalendarError::Unsupported(
+                                    "deleting recurring events is not supported yet (occurrence scope selection is required)"
+                                        .into(),
+                                ))
+                            });
+                        }
                         let cal_id = state.events[index].calendar_id.clone();
                         let is_ro = state
                             .calendars

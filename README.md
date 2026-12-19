@@ -2,29 +2,35 @@
 
 Cross-platform system calendar [`nshm`](https://nsh.dev) crate for **Native Shell (NSH 0.10.1+)** apps, providing strongly-typed Rust APIs and `#[native_module("nsh-calendar")]` TSX bindings over each platform's native calendar store.
 
-- **iOS & macOS**: Shared Apple `EventKit` backend with iOS 17+ / macOS 14+ `requestFullAccessToEventsWithCompletion:` support and automatic fallback on earlier OS versions.
+- **iOS & macOS**: Shared Apple `EventKit` backend with iOS 17+ / macOS 14+ `requestFullAccessToEventsWithCompletion:` support, automatic fallback on earlier OS versions, and chunked queries for ranges beyond EventKit's 4-year predicate limit.
 - **Android**: Generic `CalendarContract` Java bridge (`dev.nsh.calendar.CalendarBridge`) loaded through `ndk-context` and the `Application` `ClassLoader`, integrated with `nsh-platform-android`'s `nsh::permissions` runtime permission flow.
 - **Testing & Headless**: Built-in scriptable `FakeCalendarBackend` (feature `fake`, enabled by default) with permission toggling, seeded calendars, full CRUD, call recording, and deterministic error injection.
 - **Linux / Windows / Web**: Compiles cleanly and returns `CalendarError::Unsupported` (or uses `FakeCalendarBackend` in tests).
 
-## Platform Matrix
+## Platform Matrix & Verification Status
 
-| Platform | Native Store | Permissions & Packaging Metadata | Notes |
+| Platform | Native Store | Packaging Metadata | Verification Status |
 |---|---|---|---|
-| **iOS** | Apple `EventKit` | `NSCalendarsUsageDescription`, `NSCalendarsFullAccessUsageDescription` (+ localized `infoPlistStrings`) | Supports `iOS 17+` full/write-only access and earlier `EKAuthorizationStatusAuthorized` |
-| **macOS** | Apple `EventKit` | `NSCalendarsUsageDescription`, `NSCalendarsFullAccessUsageDescription`, `com.apple.security.personal-information.calendars` entitlement | Opens System Settings Privacy > Calendars via `open_settings()`; safely returns `Unavailable` in bare binaries without `Info.plist` |
-| **Android** | `CalendarContract` | `READ_CALENDAR`, `WRITE_CALENDAR`, bundled `android/libs/nsh-calendar-android.jar` | Uses `nsh-platform-android` `nsh::permissions` for runtime prompts; handles all-day UTC/local midnight conversions |
-| **Linux / Windows / Web** | Stub fallback | None | Returns `PermissionStatus::Unavailable` / `CalendarError::Unsupported` |
-| **Tests / Headless** | `FakeCalendarBackend` | None | In-memory backend with error injection & call recording |
+| **iOS** | Apple `EventKit` | `NSCalendarsUsageDescription`, `NSCalendarsFullAccessUsageDescription` (+ localized `infoPlistStrings`) | Objective-C + Rust cross-checked in CI (`aarch64-apple-ios`, `aarch64-apple-ios-sim`). Not yet executed on physical iOS hardware or simulator in CI. |
+| **macOS** | Apple `EventKit` | `NSCalendarsUsageDescription`, `NSCalendarsFullAccessUsageDescription`, `com.apple.security.personal-information.calendars` entitlement | Compiled and linked against `EventKit`/`AppKit` on macOS; Foundation JSON serialization and bare-binary safety tested in CI. Interactive TCC prompt in a signed `.app` bundle not yet run in CI. |
+| **Android** | `CalendarContract` | `READ_CALENDAR`, `WRITE_CALENDAR`, bundled `android/libs/nsh-calendar-android.jar` | Java compiled with `javac --release 11 -Xlint:all -Werror` with reproducible JAR verification; Rust JNI cross-checked for `aarch64-linux-android` and `armv7-linux-androideabi`. Not yet executed on an Android device/emulator in CI. |
+| **Linux / Windows / Web** | Stub fallback | None | Compiles cleanly; returns `PermissionStatus::Unavailable` / `CalendarError::Unsupported`. |
+| **Tests / Headless** | `FakeCalendarBackend` | None | Covered by unit and integration test suites on Linux, macOS, and Windows. |
+
+### Platform Notes & Current Limitations
+
+- **Event `url` field on Android**: `CalendarContract.Events` has no standard event URL column; `url` is stored and returned on Apple platforms (iOS/macOS EventKit) and omitted/ignored on Android.
+- **Recurring events**: Listed recurring occurrences set `CalendarEvent.recurring = true`. Updating or deleting recurring events currently returns `CalendarError::Unsupported` across Apple, Android, and `FakeCalendarBackend` to prevent accidentally mutating the wrong occurrence or deleting an entire series; explicit occurrence-scope selection (`this` / `future` / `all`) is planned for a future release.
+- **Write-only permission**: `PermissionStatus::WriteOnly` permits creating new events (on Android, an explicit `calendar_id` is required when `READ_CALENDAR` is not granted). Listing calendars/events and updating or deleting existing events require full access (`PermissionStatus::Granted`).
 
 ## Installation
 
 ### In an NSH app
 
 ```sh
-nsh add nsh-calendar
-# or from GitHub before crates.io publication:
 nsh add github:GrinZero/nsh-calendar
+# or once published on crates.io:
+nsh add nsh-calendar
 ```
 
 ### In a Rust crate

@@ -70,6 +70,22 @@ public final class CalendarBridge {
         return app.getContentResolver();
     }
 
+    private static ContentResolver requireReadWriteResolver(Context context) {
+        Context app = requireAppContext(context);
+        if (!hasRead(app) || !hasWrite(app)) {
+            throw new IllegalStateException(
+                    "ERR_CALENDAR_PERMISSION_DENIED: Both READ_CALENDAR and WRITE_CALENDAR permissions are required");
+        }
+        return app.getContentResolver();
+    }
+
+    private static RuntimeException mapSecurityException(SecurityException err) {
+        String msg = err.getMessage();
+        return new IllegalStateException(
+                "ERR_CALENDAR_PERMISSION_DENIED: " + (msg != null && !msg.isEmpty() ? msg : "Calendar permission denied"),
+                err);
+    }
+
     public static boolean openSettings(Context context) {
         if (context == null) return false;
         Context app = context.getApplicationContext();
@@ -87,6 +103,91 @@ public final class CalendarBridge {
 
     private static String colorHex(int color) {
         return String.format("#%06X", (0xFFFFFF & color));
+    }
+
+    private static boolean nonEmpty(String value) {
+        return value != null && !value.trim().isEmpty();
+    }
+
+    private static boolean overlapsQuery(long evStart, long evEnd, long queryStart, long queryEnd) {
+        if (evStart == evEnd) {
+            return evStart >= queryStart && evStart <= queryEnd;
+        }
+        if (queryStart == queryEnd) {
+            return evStart <= queryStart && evEnd >= queryStart;
+        }
+        return evEnd > queryStart && evStart < queryEnd;
+    }
+
+    /**
+     * Parses an RFC 5545 duration string (e.g. {@code PT1H}, {@code P1D}, {@code P1W}, {@code P1DT2H30M15S})
+     * into milliseconds, returning {@code -1} when absent or unparseable.
+     */
+    private static long parseRfc5545DurationMs(String raw) {
+        if (raw == null) return -1L;
+        String s = raw.trim();
+        if (s.isEmpty()) return -1L;
+        int idx = 0;
+        if (s.charAt(idx) == '+') {
+            idx++;
+        } else if (s.charAt(idx) == '-') {
+            return -1L;
+        }
+        if (idx >= s.length() || s.charAt(idx) != 'P') return -1L;
+        idx++;
+        if (idx >= s.length()) return -1L;
+
+        boolean inTime = false;
+        long totalMs = 0L;
+        boolean parsedAny = false;
+        while (idx < s.length()) {
+            char ch = s.charAt(idx);
+            if (ch == 'T') {
+                if (inTime) return -1L;
+                inTime = true;
+                idx++;
+                continue;
+            }
+            if (ch < '0' || ch > '9') return -1L;
+            long num = 0L;
+            while (idx < s.length() && s.charAt(idx) >= '0' && s.charAt(idx) <= '9') {
+                int digit = s.charAt(idx) - '0';
+                if (num > (Long.MAX_VALUE - digit) / 10L) return -1L;
+                num = num * 10L + digit;
+                idx++;
+            }
+            if (idx >= s.length()) return -1L;
+            char unit = s.charAt(idx++);
+            long unitMs;
+            if (!inTime) {
+                if (unit == 'W') unitMs = 7L * MILLIS_PER_DAY;
+                else if (unit == 'D') unitMs = MILLIS_PER_DAY;
+                else return -1L;
+            } else {
+                if (unit == 'H') unitMs = 3_600_000L;
+                else if (unit == 'M') unitMs = 60_000L;
+                else if (unit == 'S') unitMs = 1_000L;
+                else return -1L;
+            }
+            if (num > Long.MAX_VALUE / unitMs) return -1L;
+            long part = num * unitMs;
+            if (totalMs > Long.MAX_VALUE - part) return -1L;
+            totalMs += part;
+            parsedAny = true;
+        }
+        return parsedAny ? totalMs : -1L;
+    }
+
+    private static long resolveEventEndMs(
+            long startMs, boolean dtendIsNull, long rawDtend, String duration, boolean allDay) {
+        if (!dtendIsNull) {
+            return rawDtend;
+        }
+        long durMs = parseRfc5545DurationMs(duration);
+        if (durMs >= 0L && startMs <= Long.MAX_VALUE - durMs) {
+            return startMs + durMs;
+        }
+        return allDay && startMs <= Long.MAX_VALUE - MILLIS_PER_DAY ? startMs + MILLIS_PER_DAY : startMs;
     }
 
     public static String listCalendarsJson(Context context) {
@@ -123,6 +224,8 @@ public final class CalendarBridge {
                 item.put("isPrimary", !cursor.isNull(6) && cursor.getInt(6) != 0);
                 out.put(item);
             }
+        } catch (SecurityException err) {
+            throw mapSecurityException(err);
         } catch (JSONException err) {
             throw new IllegalStateException("ERR_CALENDAR_BACKEND: " + err.getMessage(), err);
         }
@@ -195,7 +298,11 @@ public final class CalendarBridge {
                 CalendarContract.Instances.ALL_DAY,
                 CalendarContract.Instances.EVENT_TIMEZONE,
                 CalendarContract.Instances.STATUS,
-                CalendarContract.Instances.ORGANIZER
+                CalendarContract.Instances.ORGANIZER,
+                CalendarContract.Instances.RRULE,
+                CalendarContract.Instances.RDATE,
+                CalendarContract.Instances.ORIGINAL_ID,
+                CalendarContract.Instances.DURATION
             };
             JSONArray out = new JSONArray();
             try (Cursor cursor = resolver.query(
@@ -210,12 +317,17 @@ public final class CalendarBridge {
                     if (hasFilter && !filterIds.contains(calId)) continue;
                     boolean allDay = cursor.getInt(7) != 0;
                     long rawBegin = cursor.getLong(5);
-                    long rawEnd = cursor.getLong(6);
+                    String duration = cursor.isNull(14) ? null : cursor.getString(14);
+                    long rawEnd = resolveEventEndMs(
+                            rawBegin, cursor.isNull(6), cursor.isNull(6) ? 0L : cursor.getLong(6), duration, allDay);
                     long begin = allDay ? allDayUtcToLocalMidnight(rawBegin) : rawBegin;
                     long end = allDay
                             ? allDayUtcToLocalMidnight(Math.max(rawEnd, rawBegin + MILLIS_PER_DAY))
                             : rawEnd;
-                    if (end <= startMs || begin >= endMs) continue;
+                    if (!overlapsQuery(begin, end, startMs, endMs)) continue;
+                    boolean recurring = nonEmpty(cursor.isNull(11) ? null : cursor.getString(11))
+                            || nonEmpty(cursor.isNull(12) ? null : cursor.getString(12))
+                            || nonEmpty(cursor.isNull(13) ? null : cursor.getString(13));
                     JSONObject item = new JSONObject();
                     item.put("id", String.valueOf(cursor.getLong(0)));
                     item.put("calendarId", calId);
@@ -231,6 +343,7 @@ public final class CalendarBridge {
                     item.put("endMs", end);
                     item.put("occurrenceStartMs", begin);
                     item.put("allDay", allDay);
+                    item.put("recurring", recurring);
                     if (!cursor.isNull(8) && !cursor.getString(8).isEmpty()) {
                         item.put("timeZone", cursor.getString(8));
                     }
@@ -247,6 +360,8 @@ public final class CalendarBridge {
                 }
             }
             return out.toString();
+        } catch (SecurityException err) {
+            throw mapSecurityException(err);
         } catch (JSONException err) {
             throw new IllegalStateException("ERR_CALENDAR_INVALID_INPUT: " + err.getMessage(), err);
         }
@@ -270,7 +385,7 @@ public final class CalendarBridge {
         }
     }
 
-    private static long resolveTargetCalendarId(ContentResolver resolver, String requested) {
+    private static long resolveTargetCalendarId(ContentResolver resolver, String requested, boolean canRead) {
         if (requested != null && !requested.trim().isEmpty()) {
             long id;
             try {
@@ -278,8 +393,14 @@ public final class CalendarBridge {
             } catch (NumberFormatException err) {
                 throw new IllegalStateException("ERR_CALENDAR_INVALID_INPUT: Invalid calendarId", err);
             }
-            verifyCalendarWritable(resolver, id);
+            if (canRead) {
+                verifyCalendarWritable(resolver, id);
+            }
             return id;
+        }
+        if (!canRead) {
+            throw new IllegalStateException(
+                    "ERR_CALENDAR_PERMISSION_DENIED: READ_CALENDAR permission is required when calendarId is omitted");
         }
         try (Cursor cursor = resolver.query(
                 CalendarContract.Calendars.CONTENT_URI,
@@ -310,7 +431,11 @@ public final class CalendarBridge {
             CalendarContract.Events.DTEND,
             CalendarContract.Events.ALL_DAY,
             CalendarContract.Events.EVENT_TIMEZONE,
-            CalendarContract.Events.STATUS
+            CalendarContract.Events.STATUS,
+            CalendarContract.Events.DURATION,
+            CalendarContract.Events.RRULE,
+            CalendarContract.Events.RDATE,
+            CalendarContract.Events.ORIGINAL_ID
         };
         try (Cursor cursor = resolver.query(uri, projection, null, null, null)) {
             if (cursor == null || !cursor.moveToFirst()) {
@@ -328,12 +453,21 @@ public final class CalendarBridge {
             }
             boolean allDay = cursor.getInt(7) != 0;
             long rawStart = cursor.getLong(5);
-            long rawEnd = cursor.getLong(6);
-            item.put("startMs", allDay ? allDayUtcToLocalMidnight(rawStart) : rawStart);
-            item.put(
-                    "endMs",
-                    allDay ? allDayUtcToLocalMidnight(Math.max(rawEnd, rawStart + MILLIS_PER_DAY)) : rawEnd);
+            String duration = cursor.isNull(10) ? null : cursor.getString(10);
+            long rawEnd = resolveEventEndMs(
+                    rawStart, cursor.isNull(6), cursor.isNull(6) ? 0L : cursor.getLong(6), duration, allDay);
+            long start = allDay ? allDayUtcToLocalMidnight(rawStart) : rawStart;
+            long end = allDay
+                    ? allDayUtcToLocalMidnight(Math.max(rawEnd, rawStart + MILLIS_PER_DAY))
+                    : rawEnd;
+            boolean recurring = nonEmpty(cursor.isNull(11) ? null : cursor.getString(11))
+                    || nonEmpty(cursor.isNull(12) ? null : cursor.getString(12))
+                    || nonEmpty(cursor.isNull(13) ? null : cursor.getString(13));
+            item.put("startMs", start);
+            item.put("endMs", end);
+            item.put("occurrenceStartMs", start);
             item.put("allDay", allDay);
+            item.put("recurring", recurring);
             if (!cursor.isNull(8) && !cursor.getString(8).isEmpty()) {
                 item.put("timeZone", cursor.getString(8));
             }
@@ -348,23 +482,33 @@ public final class CalendarBridge {
     }
 
     public static String createEventJson(Context context, String inputJson) {
-        ContentResolver resolver = requireWriteResolver(context);
+        Context app = requireAppContext(context);
+        ContentResolver resolver = requireWriteResolver(app);
+        boolean canRead = hasRead(app);
         try {
             JSONObject input = new JSONObject(inputJson);
             String requestedCal = input.isNull("calendarId") ? "" : input.optString("calendarId", "");
-            long calId = resolveTargetCalendarId(resolver, requestedCal);
+            long calId = resolveTargetCalendarId(resolver, requestedCal, canRead);
             ContentValues values = new ContentValues();
             values.put(CalendarContract.Events.CALENDAR_ID, calId);
-            values.put(CalendarContract.Events.TITLE, input.getString("title"));
+            String title = input.getString("title");
+            values.put(CalendarContract.Events.TITLE, title);
+            String description = null;
             if (input.has("description") && !input.isNull("description")) {
-                values.put(CalendarContract.Events.DESCRIPTION, input.optString("description", ""));
+                description = input.optString("description", "");
+                values.put(CalendarContract.Events.DESCRIPTION, description);
             }
+            String location = null;
             if (input.has("location") && !input.isNull("location")) {
-                values.put(CalendarContract.Events.EVENT_LOCATION, input.optString("location", ""));
+                location = input.optString("location", "");
+                values.put(CalendarContract.Events.EVENT_LOCATION, location);
             }
             boolean allDay = input.optBoolean("allDay", false);
             long rawStart = input.getLong("startMs");
             long rawEnd = input.getLong("endMs");
+            String effectiveTz;
+            long storedStart;
+            long storedEnd;
             if (allDay) {
                 long utcStart = allDayLocalToUtcMidnight(rawStart, false, Long.MIN_VALUE);
                 long utcEnd = allDayLocalToUtcMidnight(rawEnd, true, utcStart + MILLIS_PER_DAY);
@@ -372,6 +516,9 @@ public final class CalendarBridge {
                 values.put(CalendarContract.Events.DTEND, utcEnd);
                 values.put(CalendarContract.Events.ALL_DAY, 1);
                 values.put(CalendarContract.Events.EVENT_TIMEZONE, "UTC");
+                effectiveTz = "UTC";
+                storedStart = allDayUtcToLocalMidnight(utcStart);
+                storedEnd = allDayUtcToLocalMidnight(utcEnd);
             } else {
                 values.put(CalendarContract.Events.DTSTART, rawStart);
                 values.put(CalendarContract.Events.DTEND, rawEnd);
@@ -379,20 +526,43 @@ public final class CalendarBridge {
                 String tz = input.isNull("timeZone")
                         ? TimeZone.getDefault().getID()
                         : input.optString("timeZone", TimeZone.getDefault().getID());
-                values.put(CalendarContract.Events.EVENT_TIMEZONE, tz.isEmpty() ? TimeZone.getDefault().getID() : tz);
+                effectiveTz = tz.isEmpty() ? TimeZone.getDefault().getID() : tz;
+                values.put(CalendarContract.Events.EVENT_TIMEZONE, effectiveTz);
+                storedStart = rawStart;
+                storedEnd = rawEnd;
             }
             Uri inserted = resolver.insert(CalendarContract.Events.CONTENT_URI, values);
             if (inserted == null) {
                 throw new IllegalStateException("ERR_CALENDAR_BACKEND: Insert returned null URI");
             }
-            return readSingleEventJson(resolver, ContentUris.parseId(inserted));
+            long newEventId = ContentUris.parseId(inserted);
+            if (canRead) {
+                return readSingleEventJson(resolver, newEventId);
+            }
+            // Write-only permission cannot read the newly inserted row back; synthesize from written values.
+            JSONObject item = new JSONObject();
+            item.put("id", String.valueOf(newEventId));
+            item.put("calendarId", String.valueOf(calId));
+            item.put("title", title);
+            if (description != null && !description.isEmpty()) item.put("description", description);
+            if (location != null && !location.isEmpty()) item.put("location", location);
+            item.put("startMs", storedStart);
+            item.put("endMs", storedEnd);
+            item.put("occurrenceStartMs", storedStart);
+            item.put("allDay", allDay);
+            item.put("recurring", false);
+            item.put("timeZone", effectiveTz);
+            item.put("status", "confirmed");
+            return item.toString();
+        } catch (SecurityException err) {
+            throw mapSecurityException(err);
         } catch (JSONException err) {
             throw new IllegalStateException("ERR_CALENDAR_INVALID_INPUT: " + err.getMessage(), err);
         }
     }
 
     public static String updateEventJson(Context context, String eventId, String patchJson) {
-        ContentResolver resolver = requireWriteResolver(context);
+        ContentResolver resolver = requireReadWriteResolver(context);
         try {
             long id;
             try {
@@ -406,13 +576,18 @@ public final class CalendarBridge {
             boolean existingAllDay;
             long existingStart;
             long existingEnd;
+            boolean existingRecurring;
             try (Cursor existing = resolver.query(
                     uri,
                     new String[] {
                         CalendarContract.Events.CALENDAR_ID,
                         CalendarContract.Events.ALL_DAY,
                         CalendarContract.Events.DTSTART,
-                        CalendarContract.Events.DTEND
+                        CalendarContract.Events.DTEND,
+                        CalendarContract.Events.DURATION,
+                        CalendarContract.Events.RRULE,
+                        CalendarContract.Events.RDATE,
+                        CalendarContract.Events.ORIGINAL_ID
                     },
                     null,
                     null,
@@ -423,7 +598,20 @@ public final class CalendarBridge {
                 existingCalId = existing.getLong(0);
                 existingAllDay = existing.getInt(1) != 0;
                 existingStart = existing.getLong(2);
-                existingEnd = existing.getLong(3);
+                String duration = existing.isNull(4) ? null : existing.getString(4);
+                existingEnd = resolveEventEndMs(
+                        existingStart,
+                        existing.isNull(3),
+                        existing.isNull(3) ? 0L : existing.getLong(3),
+                        duration,
+                        existingAllDay);
+                existingRecurring = nonEmpty(existing.isNull(5) ? null : existing.getString(5))
+                        || nonEmpty(existing.isNull(6) ? null : existing.getString(6))
+                        || nonEmpty(existing.isNull(7) ? null : existing.getString(7));
+            }
+            if (existingRecurring) {
+                throw new IllegalStateException(
+                        "ERR_CALENDAR_UNSUPPORTED: Updating recurring events is not supported yet (occurrence scope selection is required)");
             }
             verifyCalendarWritable(resolver, existingCalId);
 
@@ -488,46 +676,65 @@ public final class CalendarBridge {
                 }
             }
             return readSingleEventJson(resolver, id);
+        } catch (SecurityException err) {
+            throw mapSecurityException(err);
         } catch (JSONException err) {
             throw new IllegalStateException("ERR_CALENDAR_INVALID_INPUT: " + err.getMessage(), err);
         }
     }
 
     public static void deleteEvent(Context context, String eventId, String calendarId) {
-        ContentResolver resolver = requireWriteResolver(context);
-        long id;
+        ContentResolver resolver = requireReadWriteResolver(context);
         try {
-            id = Long.parseLong(eventId.trim());
-        } catch (NumberFormatException err) {
-            throw new IllegalStateException("ERR_CALENDAR_INVALID_INPUT: Invalid eventId", err);
-        }
-        Uri uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, id);
-        String expectedCal = calendarId != null ? calendarId.trim() : "";
-        long existingCalId;
-        try (Cursor existing = resolver.query(
-                uri,
-                new String[] {CalendarContract.Events.CALENDAR_ID},
-                null,
-                null,
-                null)) {
-            if (existing == null || !existing.moveToFirst()) {
+            long id;
+            try {
+                id = Long.parseLong(eventId.trim());
+            } catch (NumberFormatException err) {
+                throw new IllegalStateException("ERR_CALENDAR_INVALID_INPUT: Invalid eventId", err);
+            }
+            Uri uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, id);
+            String expectedCal = calendarId != null ? calendarId.trim() : "";
+            long existingCalId;
+            boolean existingRecurring;
+            try (Cursor existing = resolver.query(
+                    uri,
+                    new String[] {
+                        CalendarContract.Events.CALENDAR_ID,
+                        CalendarContract.Events.RRULE,
+                        CalendarContract.Events.RDATE,
+                        CalendarContract.Events.ORIGINAL_ID
+                    },
+                    null,
+                    null,
+                    null)) {
+                if (existing == null || !existing.moveToFirst()) {
+                    throw new IllegalStateException("ERR_CALENDAR_NOT_FOUND: System calendar event not found");
+                }
+                existingCalId = existing.getLong(0);
+                existingRecurring = nonEmpty(existing.isNull(1) ? null : existing.getString(1))
+                        || nonEmpty(existing.isNull(2) ? null : existing.getString(2))
+                        || nonEmpty(existing.isNull(3) ? null : existing.getString(3));
+            }
+            if (!expectedCal.isEmpty() && !expectedCal.equals(String.valueOf(existingCalId))) {
                 throw new IllegalStateException("ERR_CALENDAR_NOT_FOUND: System calendar event not found");
             }
-            existingCalId = existing.getLong(0);
-        }
-        if (!expectedCal.isEmpty() && !expectedCal.equals(String.valueOf(existingCalId))) {
-            throw new IllegalStateException("ERR_CALENDAR_NOT_FOUND: System calendar event not found");
-        }
-        verifyCalendarWritable(resolver, existingCalId);
+            if (existingRecurring) {
+                throw new IllegalStateException(
+                        "ERR_CALENDAR_UNSUPPORTED: Deleting recurring events is not supported yet (occurrence scope selection is required)");
+            }
+            verifyCalendarWritable(resolver, existingCalId);
 
-        int deleted = expectedCal.isEmpty()
-                ? resolver.delete(uri, null, null)
-                : resolver.delete(
-                        uri,
-                        CalendarContract.Events.CALENDAR_ID + " = ?",
-                        new String[] {expectedCal});
-        if (deleted <= 0) {
-            throw new IllegalStateException("ERR_CALENDAR_NOT_FOUND: System calendar event not found");
+            int deleted = expectedCal.isEmpty()
+                    ? resolver.delete(uri, null, null)
+                    : resolver.delete(
+                            uri,
+                            CalendarContract.Events.CALENDAR_ID + " = ?",
+                            new String[] {expectedCal});
+            if (deleted <= 0) {
+                throw new IllegalStateException("ERR_CALENDAR_NOT_FOUND: System calendar event not found");
+            }
+        } catch (SecurityException err) {
+            throw mapSecurityException(err);
         }
     }
 }

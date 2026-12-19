@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+// EventKit caps predicateForEventsWithStartDate:endDate:calendars: at 4 years.
+// Chunk queries into 3-year slices (safely below 4 years even across leap years).
+static const double kNshCalendarMaxChunkSeconds = 3.0 * 365.0 * 86400.0;
+
 static int32_t NshCalendarMapAuthStatus(EKAuthorizationStatus status);
 
 static NSRecursiveLock *NshCalendarLock(void) {
@@ -26,19 +30,51 @@ static NSRecursiveLock *NshCalendarLock(void) {
 static EKEventStore *gNshCalendarStore = nil;
 static int32_t gNshCalendarLastResetStatus = -1;
 
-static BOOL NshCalendarHasUsageDescription(void) {
-    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
-    if (!info) return NO;
-    id full = info[@"NSCalendarsFullAccessUsageDescription"];
-    if ([full isKindOfClass:[NSString class]] && [(NSString *)full length] > 0) {
-        return YES;
-    }
-    id legacy = info[@"NSCalendarsUsageDescription"];
-    return [legacy isKindOfClass:[NSString class]] && [(NSString *)legacy length] > 0;
+// Always produce a CFBoolean-backed NSNumber so NSJSONSerialization emits JSON
+// `true`/`false` instead of `1`/`0` (C logical expressions like `!x` or `a && b`
+// have type `int` and would otherwise box via `numberWithInt:`).
+static NSNumber *NshCalendarJsonBool(BOOL value) {
+    return value ? @YES : @NO;
 }
 
-static BOOL NshCalendarEnvironmentReady(void) {
-    return NSBundle.mainBundle.bundleIdentifier.length > 0 && NshCalendarHasUsageDescription();
+static BOOL NshCalendarInfoStringPresent(NSDictionary *info, NSString *key) {
+    id val = info[key];
+    return [val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0;
+}
+
+static BOOL NshCalendarHasFullAccessUsageDescription(void) {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    if (!info) return NO;
+    BOOL hasFull = NshCalendarInfoStringPresent(info, @"NSCalendarsFullAccessUsageDescription");
+    BOOL hasLegacy = NshCalendarInfoStringPresent(info, @"NSCalendarsUsageDescription");
+    if (@available(iOS 17.0, macOS 14.0, *)) {
+        return hasFull;
+    }
+    return hasLegacy || hasFull;
+}
+
+static BOOL NshCalendarHasWriteUsageDescription(void) {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    if (!info) return NO;
+    BOOL hasFull = NshCalendarInfoStringPresent(info, @"NSCalendarsFullAccessUsageDescription");
+    BOOL hasWriteOnly = NshCalendarInfoStringPresent(info, @"NSCalendarsWriteOnlyAccessUsageDescription");
+    BOOL hasLegacy = NshCalendarInfoStringPresent(info, @"NSCalendarsUsageDescription");
+    if (@available(iOS 17.0, macOS 14.0, *)) {
+        return hasFull || hasWriteOnly;
+    }
+    return hasLegacy || hasFull;
+}
+
+static BOOL NshCalendarHasBundleId(void) {
+    return NSBundle.mainBundle.bundleIdentifier.length > 0;
+}
+
+static BOOL NshCalendarEnvironmentReadyForFullAccess(void) {
+    return NshCalendarHasBundleId() && NshCalendarHasFullAccessUsageDescription();
+}
+
+static BOOL NshCalendarEnvironmentReadyForWrite(void) {
+    return NshCalendarHasBundleId() && NshCalendarHasWriteUsageDescription();
 }
 
 static EKEventStore *NshCalendarStoreLocked(void) {
@@ -167,6 +203,36 @@ static NSString *NshCalendarMapAttendeeStatus(EKParticipantStatus status) {
     }
 }
 
+static BOOL NshCalendarOverlapsQuery(int64_t evStart, int64_t evEnd, int64_t queryStart, int64_t queryEnd) {
+    if (evStart == evEnd) {
+        return evStart >= queryStart && evStart <= queryEnd;
+    }
+    if (queryStart == queryEnd) {
+        return evStart <= queryStart && evEnd >= queryStart;
+    }
+    return evEnd > queryStart && evStart < queryEnd;
+}
+
+static NSDictionary *NshCalendarCalendarDict(
+    NSString *ident,
+    NSString *title,
+    NSString *accountName,
+    NSString *accountType,
+    NSString *colorHex,
+    BOOL readOnly,
+    BOOL isPrimary
+) {
+    NSMutableDictionary *item = [NSMutableDictionary new];
+    item[@"id"] = ident ?: @"";
+    item[@"title"] = title ?: @"Calendar";
+    if (accountName.length > 0) item[@"accountName"] = accountName;
+    if (accountType.length > 0) item[@"accountType"] = accountType;
+    if (colorHex.length > 0) item[@"color"] = colorHex;
+    item[@"readOnly"] = NshCalendarJsonBool(readOnly);
+    item[@"isPrimary"] = NshCalendarJsonBool(isPrimary);
+    return item;
+}
+
 static NSDictionary *NshCalendarEventDict(EKEvent *ev) {
     NSMutableDictionary *dict = [NSMutableDictionary new];
     dict[@"id"] = ev.eventIdentifier ?: @"";
@@ -176,7 +242,8 @@ static NSDictionary *NshCalendarEventDict(EKEvent *ev) {
     if (ev.location.length > 0) dict[@"location"] = ev.location;
     dict[@"startMs"] = @((int64_t)llround(ev.startDate.timeIntervalSince1970 * 1000.0));
     dict[@"endMs"] = @((int64_t)llround(ev.endDate.timeIntervalSince1970 * 1000.0));
-    dict[@"allDay"] = @(ev.allDay);
+    dict[@"allDay"] = NshCalendarJsonBool(ev.allDay);
+    dict[@"recurring"] = NshCalendarJsonBool(ev.hasRecurrenceRules || ev.isDetached);
     if (ev.timeZone.name.length > 0) dict[@"timeZone"] = ev.timeZone.name;
     if (ev.URL.absoluteString.length > 0) dict[@"url"] = ev.URL.absoluteString;
     if (ev.occurrenceDate) {
@@ -207,8 +274,18 @@ void nsh_calendar_free_string(char *ptr) {
     if (ptr) free(ptr);
 }
 
+// Exposes real Foundation NSJSONSerialization output for Rust unit tests so JSON
+// boolean encoding (`true`/`false` vs `1`/`0`) is verified directly against Clang+Foundation.
+char *nsh_calendar_serialize_sample_calendars_json(char **error_out) {
+    NSArray *sample = @[
+        NshCalendarCalendarDict(@"cal-1", @"Personal", @"iCloud", @"caldav", @"#2563EB", NO, YES),
+        NshCalendarCalendarDict(@"cal-2", @"Holidays", @"Subscribed", @"subscribed", @"#DC2626", YES, NO),
+    ];
+    return NshCalendarSerializeJson(sample, error_out);
+}
+
 int32_t nsh_calendar_permission_status(void) {
-    if (!NshCalendarEnvironmentReady()) return 4;
+    if (!NshCalendarEnvironmentReadyForWrite()) return 4;
     int32_t status = NshCalendarMapAuthStatus(
         [EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent]
     );
@@ -225,7 +302,7 @@ int32_t nsh_calendar_permission_status(void) {
 }
 
 int32_t nsh_calendar_request_permission(char **error_out) {
-    if (!NshCalendarEnvironmentReady()) return 4;
+    if (!NshCalendarEnvironmentReadyForFullAccess()) return 4;
     int32_t current = nsh_calendar_permission_status();
     if (current == 1 || current == 3) return current;
 
@@ -276,42 +353,56 @@ int32_t nsh_calendar_request_permission(char **error_out) {
 }
 
 int32_t nsh_calendar_open_settings(void) {
-    if (!NSBundle.mainBundle.bundleIdentifier.length) return 0;
+    if (!NshCalendarHasBundleId()) return 0;
 #if TARGET_OS_OSX
     NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"];
     if (!url) return 0;
-    __block BOOL opened = NO;
-    dispatch_block_t openBlock = ^{
-        opened = [[NSWorkspace sharedWorkspace] openURL:url];
-    };
     if (NSThread.isMainThread) {
-        openBlock();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), openBlock);
+        return [[NSWorkspace sharedWorkspace] openURL:url] ? 1 : 0;
     }
-    return opened ? 1 : 0;
+    if (@available(macOS 10.15, *)) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block BOOL opened = NO;
+        NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+        [[NSWorkspace sharedWorkspace] openURL:url configuration:config completionHandler:^(NSRunningApplication * _Nullable app, NSError * _Nullable error) {
+            opened = (app != nil && error == nil);
+            dispatch_semaphore_signal(sem);
+        }];
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+            return 0;
+        }
+        return opened ? 1 : 0;
+    }
+    return [[NSWorkspace sharedWorkspace] openURL:url] ? 1 : 0;
 #else
     NSURL *url = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
     if (!url) return 0;
-    dispatch_block_t openBlock = ^{
-        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
-    };
     if (NSThread.isMainThread) {
-        openBlock();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), openBlock);
+        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+        return 1;
     }
-    return 1;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL opened = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
+            opened = success;
+            dispatch_semaphore_signal(sem);
+        }];
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+        return 0;
+    }
+    return opened ? 1 : 0;
 #endif
 }
 
-static BOOL NshCalendarEnsureReadPermissionLocked(EKEventStore *store, char **errorOut) {
-    if (!NshCalendarEnvironmentReady()) {
+static BOOL NshCalendarEnsureFullAccessLocked(EKEventStore *store, char **errorOut) {
+    if (!NshCalendarEnvironmentReadyForFullAccess()) {
         NshCalendarSetError(
             errorOut,
             @"ERR_CALENDAR_UNSUPPORTED",
             nil,
-            @"Calendar access requires an app bundle with NSCalendarsUsageDescription or NSCalendarsFullAccessUsageDescription"
+            @"Full calendar access requires an app bundle with NSCalendarsFullAccessUsageDescription (or NSCalendarsUsageDescription prior to iOS 17 / macOS 14)"
         );
         return NO;
     }
@@ -329,28 +420,28 @@ static BOOL NshCalendarEnsureReadPermissionLocked(EKEventStore *store, char **er
     return NO;
 }
 
-static BOOL NshCalendarEnsureWritePermissionLocked(EKEventStore *store, char **errorOut) {
-    if (!NshCalendarEnvironmentReady()) {
+static int32_t NshCalendarEnsureCreatePermissionLocked(EKEventStore *store, char **errorOut) {
+    if (!NshCalendarEnvironmentReadyForWrite()) {
         NshCalendarSetError(
             errorOut,
             @"ERR_CALENDAR_UNSUPPORTED",
             nil,
-            @"Calendar access requires an app bundle with NSCalendarsUsageDescription or NSCalendarsFullAccessUsageDescription"
+            @"Calendar access requires an app bundle with calendar usage descriptions in Info.plist"
         );
-        return NO;
+        return -1;
     }
     int32_t status = NshCalendarMapAuthStatus(
         [EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent]
     );
     NshCalendarSyncStoreResetLocked(store, status);
-    if (status == 1 || status == 2) return YES;
+    if (status == 1 || status == 2) return status;
     NshCalendarSetError(
         errorOut,
         @"ERR_CALENDAR_PERMISSION_DENIED",
         nil,
         @"System calendar write permission is not granted"
     );
-    return NO;
+    return -1;
 }
 
 char *nsh_calendar_list_calendars(char **error_out) {
@@ -358,21 +449,23 @@ char *nsh_calendar_list_calendars(char **error_out) {
     [lock lock];
     @try {
         EKEventStore *store = NshCalendarStoreLocked();
-        if (!NshCalendarEnsureReadPermissionLocked(store, error_out)) return NULL;
+        if (!NshCalendarEnsureFullAccessLocked(store, error_out)) return NULL;
         EKCalendar *defaultCal = store.defaultCalendarForNewEvents;
         NSArray<EKCalendar *> *cals = [store calendarsForEntityType:EKEntityTypeEvent];
         NSMutableArray *result = [NSMutableArray arrayWithCapacity:cals.count];
         for (EKCalendar *cal in cals) {
-            NSMutableDictionary *item = [NSMutableDictionary new];
-            item[@"id"] = cal.calendarIdentifier ?: @"";
-            item[@"title"] = cal.title ?: @"Calendar";
-            if (cal.source.title.length > 0) item[@"accountName"] = cal.source.title;
-            item[@"accountType"] = NshCalendarMapSourceType(cal.source.sourceType);
-            NSString *hex = NshCalendarHexFromCGColor(cal.CGColor);
-            if (hex) item[@"color"] = hex;
-            item[@"readOnly"] = @(!cal.allowsContentModifications);
-            item[@"isPrimary"] = @(defaultCal != nil && [cal.calendarIdentifier isEqualToString:defaultCal.calendarIdentifier]);
-            [result addObject:item];
+            BOOL readOnly = !cal.allowsContentModifications;
+            BOOL isPrimary = defaultCal != nil
+                && [cal.calendarIdentifier isEqualToString:defaultCal.calendarIdentifier];
+            [result addObject:NshCalendarCalendarDict(
+                cal.calendarIdentifier,
+                cal.title,
+                cal.source.title,
+                NshCalendarMapSourceType(cal.source.sourceType),
+                NshCalendarHexFromCGColor(cal.CGColor),
+                readOnly,
+                isPrimary
+            )];
         }
         return NshCalendarSerializeJson(result, error_out);
     } @finally {
@@ -383,16 +476,19 @@ char *nsh_calendar_list_calendars(char **error_out) {
 char *nsh_calendar_list_events(const char *query_json, char **error_out) {
     NSDictionary *query = NshCalendarParseJsonObject(query_json, error_out);
     if (!query) return NULL;
-    double startMs = [query[@"startMs"] doubleValue];
-    double endMs = [query[@"endMs"] doubleValue];
-    NSDate *startDate = [NSDate dateWithTimeIntervalSince1970:startMs / 1000.0];
-    NSDate *endDate = [NSDate dateWithTimeIntervalSince1970:endMs / 1000.0];
+    int64_t startMs = [query[@"startMs"] longLongValue];
+    int64_t endMs = [query[@"endMs"] longLongValue];
+    double startSec = (double)startMs / 1000.0;
+    double endSec = (double)endMs / 1000.0;
+    // Pad point-in-time predicates slightly so EventKit includes boundary & zero-duration events;
+    // exact overlap filtering runs below.
+    double predicateEndSec = (endMs == startMs) ? (endSec + 1.0) : endSec;
 
     NSRecursiveLock *lock = NshCalendarLock();
     [lock lock];
     @try {
         EKEventStore *store = NshCalendarStoreLocked();
-        if (!NshCalendarEnsureReadPermissionLocked(store, error_out)) return NULL;
+        if (!NshCalendarEnsureFullAccessLocked(store, error_out)) return NULL;
         id rawCalIds = query[@"calendarIds"];
         NSArray<EKCalendar *> *calendars = nil;
         if ([rawCalIds isKindOfClass:[NSArray class]]) {
@@ -409,25 +505,79 @@ char *nsh_calendar_list_events(const char *query_json, char **error_out) {
             calendars = filtered;
         }
 
-        NSPredicate *predicate = [store predicateForEventsWithStartDate:startDate endDate:endDate calendars:calendars];
-        NSArray<EKEvent *> *events = [store eventsMatchingPredicate:predicate];
-        NSMutableArray *result = [NSMutableArray arrayWithCapacity:events.count];
-        for (EKEvent *ev in events) {
-            [result addObject:NshCalendarEventDict(ev)];
+        NSMutableArray<NSDictionary *> *result = [NSMutableArray new];
+        NSMutableSet<NSString *> *seen = [NSMutableSet new];
+        double cursor = startSec;
+        while (cursor < predicateEndSec) {
+            double chunkEnd = cursor + kNshCalendarMaxChunkSeconds;
+            if (chunkEnd > predicateEndSec) chunkEnd = predicateEndSec;
+            NSDate *chunkStartDate = [NSDate dateWithTimeIntervalSince1970:cursor];
+            NSDate *chunkEndDate = [NSDate dateWithTimeIntervalSince1970:chunkEnd];
+            NSPredicate *predicate = [store predicateForEventsWithStartDate:chunkStartDate
+                                                                    endDate:chunkEndDate
+                                                                  calendars:calendars];
+            NSArray<EKEvent *> *events = [store eventsMatchingPredicate:predicate];
+            for (EKEvent *ev in events) {
+                int64_t evStart = (int64_t)llround(ev.startDate.timeIntervalSince1970 * 1000.0);
+                int64_t evEnd = (int64_t)llround(ev.endDate.timeIntervalSince1970 * 1000.0);
+                if (!NshCalendarOverlapsQuery(evStart, evEnd, startMs, endMs)) {
+                    continue;
+                }
+                int64_t occMs = ev.occurrenceDate
+                    ? (int64_t)llround(ev.occurrenceDate.timeIntervalSince1970 * 1000.0)
+                    : evStart;
+                NSString *dedupKey = [NSString stringWithFormat:@"%@|%lld|%lld",
+                    ev.eventIdentifier ?: @"", occMs, evStart];
+                if ([seen containsObject:dedupKey]) continue;
+                [seen addObject:dedupKey];
+                [result addObject:NshCalendarEventDict(ev)];
+            }
+            if (chunkEnd <= cursor) break;
+            cursor = chunkEnd;
         }
+
+        [result sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            int64_t sa = [a[@"startMs"] longLongValue];
+            int64_t sb = [b[@"startMs"] longLongValue];
+            if (sa < sb) return NSOrderedAscending;
+            if (sa > sb) return NSOrderedDescending;
+            NSString *ia = a[@"id"] ?: @"";
+            NSString *ib = b[@"id"] ?: @"";
+            return [ia compare:ib];
+        }];
         return NshCalendarSerializeJson(result, error_out);
     } @finally {
         [lock unlock];
     }
 }
 
-static BOOL NshCalendarApplyFields(EKEvent *ev, NSDictionary *input, EKEventStore *store, char **errorOut) {
+static BOOL NshCalendarApplyFields(
+    EKEvent *ev,
+    NSDictionary *input,
+    EKEventStore *store,
+    int32_t permStatus,
+    char **errorOut
+) {
     if ([input[@"calendarId"] isKindOfClass:[NSString class]]) {
         NSString *calId = input[@"calendarId"];
         if (calId.length > 0) {
             EKCalendar *target = [store calendarWithIdentifier:calId];
             if (!target) {
-                NshCalendarSetError(errorOut, @"ERR_CALENDAR_NOT_FOUND", nil, @"Target system calendar not found");
+                if (permStatus == 2) {
+                    NshCalendarSetError(
+                        errorOut,
+                        @"ERR_CALENDAR_PERMISSION_DENIED",
+                        nil,
+                        @"Selecting a specific calendar requires full calendar access"
+                    );
+                } else {
+                    NshCalendarSetError(
+                        errorOut,
+                        @"ERR_CALENDAR_NOT_FOUND",
+                        nil,
+                        @"Target system calendar not found"
+                    );
+                }
                 return NO;
             }
             if (!target.allowsContentModifications) {
@@ -494,9 +644,10 @@ char *nsh_calendar_create_event(const char *input_json, char **error_out) {
     [lock lock];
     @try {
         EKEventStore *store = NshCalendarStoreLocked();
-        if (!NshCalendarEnsureWritePermissionLocked(store, error_out)) return NULL;
+        int32_t permStatus = NshCalendarEnsureCreatePermissionLocked(store, error_out);
+        if (permStatus < 0) return NULL;
         EKEvent *ev = [EKEvent eventWithEventStore:store];
-        if (!NshCalendarApplyFields(ev, input, store, error_out)) return NULL;
+        if (!NshCalendarApplyFields(ev, input, store, permStatus, error_out)) return NULL;
         NSError *err = nil;
         if (![store saveEvent:ev span:EKSpanThisEvent commit:YES error:&err]) {
             NshCalendarSetError(error_out, @"ERR_CALENDAR_BACKEND", err, @"Failed to save calendar event");
@@ -515,18 +666,27 @@ char *nsh_calendar_update_event(const char *event_id, const char *patch_json, ch
     [lock lock];
     @try {
         EKEventStore *store = NshCalendarStoreLocked();
-        if (!NshCalendarEnsureWritePermissionLocked(store, error_out)) return NULL;
+        if (!NshCalendarEnsureFullAccessLocked(store, error_out)) return NULL;
         NSString *ident = event_id ? [NSString stringWithUTF8String:event_id] : @"";
         EKEvent *ev = [store eventWithIdentifier:ident];
         if (!ev) {
             NshCalendarSetError(error_out, @"ERR_CALENDAR_NOT_FOUND", nil, @"System calendar event not found");
             return NULL;
         }
+        if (ev.hasRecurrenceRules || ev.isDetached) {
+            NshCalendarSetError(
+                error_out,
+                @"ERR_CALENDAR_UNSUPPORTED",
+                nil,
+                @"Updating recurring events is not supported yet (occurrence scope selection is required)"
+            );
+            return NULL;
+        }
         if (ev.calendar && !ev.calendar.allowsContentModifications) {
             NshCalendarSetError(error_out, @"ERR_CALENDAR_READ_ONLY", nil, @"Source calendar is read-only");
             return NULL;
         }
-        if (!NshCalendarApplyFields(ev, patch, store, error_out)) return NULL;
+        if (!NshCalendarApplyFields(ev, patch, store, 1, error_out)) return NULL;
         NSError *err = nil;
         if (![store saveEvent:ev span:EKSpanThisEvent commit:YES error:&err]) {
             NshCalendarSetError(error_out, @"ERR_CALENDAR_BACKEND", err, @"Failed to update calendar event");
@@ -543,12 +703,21 @@ int32_t nsh_calendar_delete_event(const char *event_id, const char *calendar_id,
     [lock lock];
     @try {
         EKEventStore *store = NshCalendarStoreLocked();
-        if (!NshCalendarEnsureWritePermissionLocked(store, error_out)) return 0;
+        if (!NshCalendarEnsureFullAccessLocked(store, error_out)) return 0;
         NSString *ident = event_id ? [NSString stringWithUTF8String:event_id] : @"";
         EKEvent *ev = [store eventWithIdentifier:ident];
         NSString *expectedCal = calendar_id ? [NSString stringWithUTF8String:calendar_id] : @"";
         if (!ev || (expectedCal.length > 0 && ![ev.calendar.calendarIdentifier isEqualToString:expectedCal])) {
             NshCalendarSetError(error_out, @"ERR_CALENDAR_NOT_FOUND", nil, @"System calendar event not found");
+            return 0;
+        }
+        if (ev.hasRecurrenceRules || ev.isDetached) {
+            NshCalendarSetError(
+                error_out,
+                @"ERR_CALENDAR_UNSUPPORTED",
+                nil,
+                @"Deleting recurring events is not supported yet (occurrence scope selection is required)"
+            );
             return 0;
         }
         if (ev.calendar && !ev.calendar.allowsContentModifications) {

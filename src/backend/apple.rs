@@ -32,6 +32,8 @@ unsafe extern "C" {
         error_out: *mut *mut c_char,
     ) -> i32;
     fn nsh_calendar_free_string(ptr: *mut c_char);
+    #[cfg(test)]
+    fn nsh_calendar_serialize_sample_calendars_json(error_out: *mut *mut c_char) -> *mut c_char;
 }
 
 /// Takes ownership of a heap-allocated C string from `CalendarNative.m` and frees it.
@@ -279,5 +281,25 @@ mod tests {
         );
         let err = AppleBackend::list_calendars_sync().unwrap_err();
         assert!(matches!(err, CalendarError::Unsupported(_)));
+    }
+
+    #[test]
+    fn decodes_real_foundation_serialized_calendar_booleans() {
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe { nsh_calendar_serialize_sample_calendars_json(&mut err_ptr) };
+        let raw = unsafe { take_c_string(ptr) }.expect("Foundation JSON output");
+        let _ = unsafe { take_c_string(err_ptr) };
+
+        assert!(raw.contains("\"readOnly\":false"), "raw JSON: {raw}");
+        assert!(raw.contains("\"isPrimary\":true"), "raw JSON: {raw}");
+        assert!(raw.contains("\"readOnly\":true"), "raw JSON: {raw}");
+        assert!(raw.contains("\"isPrimary\":false"), "raw JSON: {raw}");
+
+        let calendars: Vec<Calendar> = decode_json(&raw, "sample calendars").unwrap();
+        assert_eq!(calendars.len(), 2);
+        assert!(!calendars[0].read_only);
+        assert!(calendars[0].is_primary);
+        assert!(calendars[1].read_only);
+        assert!(!calendars[1].is_primary);
     }
 }
