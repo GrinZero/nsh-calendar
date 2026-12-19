@@ -1,0 +1,93 @@
+[package]
+name = "nsh-calendar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "Cross-platform system calendar nshm for Native Shell (EventKit on iOS/macOS, CalendarContract on Android, and a scriptable fake backend)"
+repository = "https://github.com/GrinZero/nsh-calendar"
+readme = "README.md"
+keywords = ["nshm", "calendar", "eventkit", "android", "ios"]
+categories = ["os", "api-bindings"]
+include = [
+    "/Cargo.toml",
+    "/build.rs",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/README.md",
+    "/src/**",
+    "/native/apple/**",
+    "/native/android/**",
+    "/android/libs/nsh-calendar-android.jar",
+]
+
+[lib]
+name = "nsh_calendar"
+path = "src/lib.rs"
+
+[features]
+default = ["fake"]
+# Scriptable in-memory backend for unit/integration tests and headless hosts.
+fake = []
+
+[dependencies]
+nsh-core = "0.10.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+nsh-platform-android = { version = "0.10.1", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
+
+# --- NSH 0.10.1 packaging metadata -------------------------------------------
+
+[package.metadata.nsh.ios.infoPlist]
+NSCalendarsUsageDescription = "Access your calendars to view and manage events."
+NSCalendarsFullAccessUsageDescription = "Access your calendars to view, create, edit, and delete events."
+
+[package.metadata.nsh.ios.infoPlistStrings.zh-Hans]
+NSCalendarsUsageDescription = "访问你的日历以查看和管理日程。"
+NSCalendarsFullAccessUsageDescription = "访问你的日历以查看、创建、编辑和删除日程。"
+
+[package.metadata.nsh.ios.infoPlistStrings.zh-Hant]
+NSCalendarsUsageDescription = "存取你的行事曆以檢視和管理活動。"
+NSCalendarsFullAccessUsageDescription = "存取你的行事曆以檢視、建立、編輯和刪除活動。"
+
+[package.metadata.nsh.ios.infoPlistStrings.ja]
+NSCalendarsUsageDescription = "予定の表示や管理のためにカレンダーへアクセスします。"
+NSCalendarsFullAccessUsageDescription = "予定の表示、作成、編集、削除のためにカレンダーへアクセスします。"
+
+[package.metadata.nsh.macos.infoPlist]
+NSCalendarsUsageDescription = "Access your calendars to view and manage events."
+NSCalendarsFullAccessUsageDescription = "Access your calendars to view, create, edit, and delete events."
+
+[package.metadata.nsh.macos.infoPlistStrings.zh-Hans]
+NSCalendarsUsageDescription = "访问你的日历以查看和管理日程。"
+NSCalendarsFullAccessUsageDescription = "访问你的日历以查看、创建、编辑和删除日程。"
+
+[package.metadata.nsh.macos.infoPlistStrings.zh-Hant]
+NSCalendarsUsageDescription = "存取你的行事曆以檢視和管理活動。"
+NSCalendarsFullAccessUsageDescription = "存取你的行事曆以檢視、建立、編輯和刪除活動。"
+
+[package.metadata.nsh.macos.infoPlistStrings.ja]
+NSCalendarsUsageDescription = "予定の表示や管理のためにカレンダーへアクセスします。"
+NSCalendarsFullAccessUsageDescription = "予定の表示、作成、編集、削除のためにカレンダーへアクセスします。"
+
+[package.metadata.nsh.macos.entitlements]
+"com.apple.security.personal-information.calendars" = true
+
+[package.metadata.nsh.android]
+permissions = [
+    "android.permission.READ_CALENDAR",
+    "android.permission.WRITE_CALENDAR",
+]
+libraries = ["android/libs/nsh-calendar-android.jar"]
